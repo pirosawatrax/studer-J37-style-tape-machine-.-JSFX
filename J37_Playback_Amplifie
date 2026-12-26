@@ -1,0 +1,142 @@
+desc:J37 Playback Amplifier
+
+slider1:15<7.5,15,7.5>Tape Speed (IPS)
+slider2:1<0,1,1{Off,On}>NAB De-emphasis
+slider3:0.5<0,1,0.01>Output Drive
+slider4:0.3<0,1,0.01>Feedback Amount
+slider5:0.2<0,1,0.01>Transformer Color
+slider6:0<-12,12,0.1>Output (dB)
+
+// 信号の流れ:
+//   De-emphasis (シェルフ) -> Cathode Follower -> Push-Pull -> Transformer -> Output
+// De-emphasis は音色づけ用の簡易版で、正確な NAB カーブではない
+
+@init
+
+// ---- biquad ----
+function bq_store(n0, n1, n2, d0, d1, d2) instance(b0 b1 b2 a1 a2)
+(
+  b0 = n0 / d0; b1 = n1 / d0; b2 = n2 / d0;
+  a1 = d1 / d0; a2 = d2 / d0;
+);
+
+// dir = -1: ローシェルフ, dir = 1: ハイシェルフ
+function bq_shelf(fc, gain_db, dir) local(amp, w0, c, beta, p, m)
+(
+  amp = 10 ^ (gain_db / 40);
+  w0 = 2 * $pi * fc / srate;
+  c = cos(w0);
+  beta = sqrt(amp) * sin(w0) * sqrt(2);
+  p = amp + 1;
+  m = (amp - 1) * dir;
+  this.bq_store(
+    amp * (p + m * c + beta),
+    -2 * amp * (m + p * c),
+    amp * (p + m * c - beta),
+    p - m * c + beta,
+    2 * (m - p * c),
+    p - m * c - beta);
+);
+
+function bq_peak(fc, q, gain_db) local(amp, w0, c, alpha)
+(
+  amp = 10 ^ (gain_db / 40);
+  w0 = 2 * $pi * fc / srate;
+  c = cos(w0);
+  alpha = sin(w0) / (2 * q);
+  this.bq_store(
+    1 + alpha * amp, -2 * c, 1 - alpha * amp,
+    1 + alpha / amp, -2 * c, 1 - alpha / amp);
+);
+
+function bq_process(x) instance(b0 b1 b2 a1 a2 x1 x2 y1 y2) local(y)
+(
+  y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2;
+  x2 = x1; x1 = x;
+  y2 = y1; y1 = y;
+  y
+);
+
+function bq_reset() instance(x1 x2 y1 y2)
+(
+  x1 = x2 = y1 = y2 = 0;
+);
+
+// ---- Cathode Follower ----
+function cf_process(x) instance(z)
+(
+  z += cf_g * (x - z);
+  z
+);
+
+// ---- Push-Pull ----
+function tanh(x) local(e)
+(
+  e = exp(2 * min(max(x, -20), 20));
+  (e - 1) / (e + 1)
+);
+
+// 正負対称。しきい値の前後で傾きが連続になる
+function pp_process(x) local(d, mag)
+(
+  d = x * pp_gain;
+  mag = abs(d);
+  mag > pp_th ? d = sign(d) * (pp_th + pp_room * tanh((mag - pp_th) / pp_room));
+  d / pp_gain
+);
+
+// ---- Transformer ----
+function tx_process(x) instance(hx hy)
+(
+  hy = tx_r * (hy + x - hx);
+  hx = x;
+  this.pk.bq_process(hy)
+);
+
+l.lo.bq_reset(); l.hi.bq_reset(); l.pk.bq_reset();
+r.lo.bq_reset(); r.hi.bq_reset(); r.pk.bq_reset();
+l.z = r.z = 0;
+l.hx = l.hy = r.hx = r.hy = 0;
+
+cf_g = 1 - exp(-2 * $pi * 50000 / srate);
+
+@slider
+
+eq_db = slider1 == 15 ? 4 : 7;
+l.lo.bq_shelf(50, eq_db, -1);
+r.lo.bq_shelf(50, eq_db, -1);
+l.hi.bq_shelf(3150, -eq_db, 1);
+r.hi.bq_shelf(3150, -eq_db, 1);
+
+pp_gain = 1 + slider3;
+pp_th = 0.3 + slider4 * 0.5;
+pp_room = 1 - slider4 * 0.3;
+
+// Color を上げるほど低域のカットと18kHz付近の持ち上げが増える
+tx_r = exp(-2 * $pi * 20 * slider5 / srate);
+pk_fc = min(18000, srate * 0.4);
+l.pk.bq_peak(pk_fc, 0.7, slider5 * 2);
+r.pk.bq_peak(pk_fc, 0.7, slider5 * 2);
+
+out_gain = 10 ^ (slider6 / 20);
+
+@sample
+
+xl = spl0;
+xr = spl1;
+
+slider2 ? (
+  xl = l.hi.bq_process(l.lo.bq_process(xl));
+  xr = r.hi.bq_process(r.lo.bq_process(xr));
+);
+
+xl = pp_process(l.cf_process(xl));
+xr = pp_process(r.cf_process(xr));
+
+slider5 > 0 ? (
+  xl = l.tx_process(xl);
+  xr = r.tx_process(xr);
+);
+
+spl0 = xl * out_gain;
+spl1 = xr * out_gain;

@@ -1,0 +1,197 @@
+desc:J37 Tape Effects
+
+slider1:15<7.5,15,7.5>Tape Speed (IPS)
+slider2:0<0,1,1{Off,On}>Gap Loss
+slider3:0<0,1,1{Off,On}>Scrape Flutter
+slider4:0.2<0,1,0.01>Scrape Flutter Depth
+slider5:0<0,1,1{Off,On}>Asperity
+slider6:0.3<0,1,0.01>Asperity Amount
+slider7:0<0,1,1{Off,On}>Crosstalk
+slider8:0.02<0,0.1,0.001>Crosstalk Level
+slider9:0<0,1,1{Off,On}>Print-through
+slider10:0.03<0,0.1,0.001>Print-through Level
+slider11:0<0,1,1{Off,On}>Dropout
+slider12:0.1<0,1,0.01>Dropout Depth
+slider13:0.2<0,1,0.01>Tape Hiss
+slider14:0<-12,12,0.1>Output (dB)
+slider15:120<20,1000,1>Print-through Time (ms)
+
+// 信号の流れ:
+//   Gap Loss -> Scrape Flutter -> Asperity -> Crosstalk
+//   -> Print-through -> Dropout -> Hiss -> Output
+// 状態を持つ関数は instance() を使い、l. / r. で左右を分離する
+
+@init
+
+SC_SIZE = 64;
+SC_DELAY = 4;        // Scrape Flutter の基準遅延 (サンプル)
+PR_SIZE = 1048576;
+
+function lpf_coef(fc)
+(
+  1 - exp(-2 * $pi * min(fc, srate * 0.45) / srate)
+);
+
+function gap_process(x) instance(z)
+(
+  z += gap_g * (x - z);
+  z
+);
+
+// 3次補間
+function cubic(base, mask, rpos) local(i, f, ym1, y0, y1, y2, c1, c2, c3)
+(
+  i = floor(rpos);
+  f = rpos - i;
+  ym1 = base[(i - 1) & mask];
+  y0  = base[ i      & mask];
+  y1  = base[(i + 1) & mask];
+  y2  = base[(i + 2) & mask];
+  c1 = 0.5 * (y1 - ym1);
+  c2 = ym1 - 2.5 * y0 + 2 * y1 - 0.5 * y2;
+  c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+  ((c3 * f + c2) * f + c1) * f + y0
+);
+
+// Scrape Flutter: ごく短い遅延を帯域ノイズで揺らす
+function scrape_process(x, d) instance(buf)
+(
+  buf[sc_wp] = x;
+  cubic(buf, SC_SIZE - 1, sc_wp - d + SC_SIZE)
+);
+
+// Asperity: 信号の大きさに比例するノイズ
+function asp_process(x) instance(z1 z2 env)
+  local(white)
+(
+  env += asp_env_g * (abs(x) - env);
+  white = rand(2) - 1;
+  z1 += asp_g1 * (white - z1);
+  z2 += asp_g2 * (z1 - z2);
+  x + (z1 - z2) * env * slider6 * 0.5
+);
+
+// Print-through: 原音を T 遅らせ、前後 T の位置に転写音を足す
+function print_process(x) instance(buf)
+  local(dry, post)
+(
+  buf[pr_wp] = x;
+  dry  = buf[(pr_wp - pr_t + PR_SIZE) & (PR_SIZE - 1)];
+  post = buf[(pr_wp - 2 * pr_t + PR_SIZE) & (PR_SIZE - 1)];
+  slider9 ? dry + (x + post) * slider10 : x
+);
+
+// ヒス: 低域を少し減らした白色ノイズ
+function hiss_process() instance(lp)
+  local(white)
+(
+  white = rand(2) - 1;
+  lp += hiss_g * (white - lp);
+  (white - lp * 0.5) * hiss_level
+);
+
+l.buf = 0;               r.buf = SC_SIZE;
+lp.buf = 2 * SC_SIZE;    rp.buf = lp.buf + PR_SIZE;
+memset(0, 0, rp.buf + PR_SIZE);
+
+l.z = r.z = 0;
+l.z1 = l.z2 = l.env = l.lp = 0;
+r.z1 = r.z2 = r.env = r.lp = 0;
+sc_wp = pr_wp = 0;
+sc_z1 = sc_z2 = 0;
+
+drop_timer = 0;
+drop_depth = 0;
+drop_gain = 1;
+
+// 係数は周波数で指定し、サンプルレートが変わっても音色を保つ
+asp_env_g = lpf_coef(500);
+asp_g1 = lpf_coef(2725);
+asp_g2 = lpf_coef(805);
+hiss_g = lpf_coef(2200);
+drop_smooth = 1 - exp(-1 / (0.002 * srate));
+
+sc_g1 = lpf_coef(4500);
+sc_g2 = lpf_coef(2500);
+// 帯域ノイズの大きさを計算して、RMSが約0.35になるように正規化する
+sc_var = (sc_g1 / (2 - sc_g1) + sc_g2 / (2 - sc_g2)
+  - 2 * sc_g1 * sc_g2 / (1 - (1 - sc_g1) * (1 - sc_g2))) / 3;
+sc_norm = 0.35 / sqrt(sc_var);
+
+@slider
+
+gap_g = lpf_coef(slider1 == 15 ? 18000 : 12000);
+
+// Depth 1.0 で遅延が最大 ±5マイクロ秒揺れる
+sc_amp = slider4 * 0.000005 * srate;
+
+pr_t = min(floor(slider15 * 0.001 * srate), PR_SIZE / 2 - 1);
+
+hiss_level = slider13 * 0.001;
+out_gain = 10 ^ (slider14 / 20);
+
+// 遅延をDAWに通知する
+pdc_delay = (slider3 ? SC_DELAY : 0) + (slider9 ? pr_t : 0);
+pdc_bot_ch = 0;
+pdc_top_ch = 2;
+
+@sample
+
+xl = spl0;
+xr = spl1;
+
+slider2 ? (
+  xl = l.gap_process(xl);
+  xr = r.gap_process(xr);
+);
+
+// Scrape Flutter (揺れは左右共通)
+white = rand(2) - 1;
+sc_z1 += sc_g1 * (white - sc_z1);
+sc_z2 += sc_g2 * (sc_z1 - sc_z2);
+d = SC_DELAY + sc_amp * max(-1, min(1, (sc_z1 - sc_z2) * sc_norm));
+yl = l.scrape_process(xl, d);
+yr = r.scrape_process(xr, d);
+slider3 ? (
+  xl = yl;
+  xr = yr;
+);
+sc_wp = (sc_wp + 1) & (SC_SIZE - 1);
+
+slider5 ? (
+  xl = l.asp_process(xl);
+  xr = r.asp_process(xr);
+);
+
+slider7 ? (
+  tl = xl + xr * slider8;
+  xr = xr + xl * slider8;
+  xl = tl;
+);
+
+// バッファはOff中も書き込み、On直後に古い音が出ないようにする
+xl = lp.print_process(xl);
+xr = rp.print_process(xr);
+pr_wp = (pr_wp + 1) & (PR_SIZE - 1);
+
+// Dropout (左右共通、約1回/秒、1〜11ms)
+drop_timer > 0 ? (
+  drop_timer -= 1;
+) : (
+  slider11 && rand(1) < 1 / srate ? (
+    drop_timer = floor((0.001 + rand(0.01)) * srate);
+    drop_depth = rand(1) * slider12;
+  );
+);
+target = slider11 && drop_timer > 0 ? 1 - drop_depth : 1;
+drop_gain += drop_smooth * (target - drop_gain);
+xl *= drop_gain;
+xr *= drop_gain;
+
+slider13 > 0 ? (
+  xl += l.hiss_process();
+  xr += r.hiss_process();
+);
+
+spl0 = xl * out_gain;
+spl1 = xr * out_gain;

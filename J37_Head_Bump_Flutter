@@ -1,0 +1,154 @@
+desc:J37 Head Bump + Flutter
+
+slider1:15<7.5,15,7.5>Tape Speed (IPS)
+slider2:0.5<0,1,0.01>Head Bump Amount
+slider3:0.3<0,1,0.01>Flutter Depth
+slider4:3.5<0.5,10,0.1>Wow Rate (Hz)
+slider5:0.3<0,1,0.01>Wow/Flutter Mix (0=wow only, 1=both)
+slider6:0<-12,12,0.1>Output (dB)
+
+// 信号の流れ: Input -> Head Bump EQ (2段) -> Wow/Flutter -> Output
+// EQとディレイの状態は左右別、変調(LFO)は左右共通
+
+@init
+
+BUF_SIZE = 65536;
+
+// ---- Peaking EQ ----
+function peak_set(fc, q, gain_db) instance(b0 b1 b2 a1 a2)
+  local(amp, w0, alpha, a0)
+(
+  w0 = 2 * $pi * fc / srate;
+  alpha = sin(w0) / (2 * q);
+  amp = 10 ^ (gain_db / 40);
+  a0 = 1 + alpha / amp;
+  b0 = (1 + alpha * amp) / a0;
+  b1 = -2 * cos(w0) / a0;
+  b2 = (1 - alpha * amp) / a0;
+  a1 = b1;
+  a2 = (1 - alpha / amp) / a0;
+);
+
+function peak_process(x) instance(b0 b1 b2 a1 a2 x1 x2 y1 y2) local(y)
+(
+  y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2;
+  x2 = x1; x1 = x;
+  y2 = y1; y1 = y;
+  y
+);
+
+function peak_reset() instance(x1 x2 y1 y2)
+(
+  x1 = x2 = y1 = y2 = 0;
+);
+
+// ---- 変調ディレイ (3次補間) ----
+function delay_process(x, d) instance(buf)
+  local(rpos, i, f, ym1, y0, y1, y2, c1, c2, c3)
+(
+  buf[wp] = x;
+  rpos = wp - d + BUF_SIZE;
+  i = floor(rpos);
+  f = rpos - i;
+  ym1 = buf[(i - 1) & (BUF_SIZE - 1)];
+  y0  = buf[ i      & (BUF_SIZE - 1)];
+  y1  = buf[(i + 1) & (BUF_SIZE - 1)];
+  y2  = buf[(i + 2) & (BUF_SIZE - 1)];
+  c1 = 0.5 * (y1 - ym1);
+  c2 = ym1 - 2.5 * y0 + 2 * y1 - 0.5 * y2;
+  c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+  ((c3 * f + c2) * f + c1) * f + y0
+);
+
+// 位相を進めて sin を返す
+function lfo(rate) instance(phase)
+(
+  phase += rate / srate;
+  phase >= 1 ? phase -= 1;
+  sin(2 * $pi * phase)
+);
+
+l.buf = 0;
+r.buf = BUF_SIZE;
+memset(0, 0, 2 * BUF_SIZE);
+wp = 0;
+
+l1.peak_reset(); l2.peak_reset();
+r1.peak_reset(); r2.peak_reset();
+wow.phase = drift.phase = flut.phase = 0;
+
+noise = noise_target = noise_count = 0;
+noise_g = 1 - exp(-2 * $pi * 1 / srate);
+smooth_g = 1 - exp(-1 / (0.05 * srate));
+base_delay = floor(0.005 * srate);
+started = 0;
+
+@slider
+
+slider1 == 15 ? (
+  fc1 = 40; g1 = 3.5; q1 = 0.6;
+  fc2 = 100; g2 = 2.0; q2 = 0.5;
+  speed_mul = 1.0;
+) : (
+  fc1 = 20; g1 = 3.0; q1 = 0.5;
+  fc2 = 50; g2 = 1.5; q2 = 0.4;
+  speed_mul = 1.5;
+);
+
+l1.peak_set(fc1, q1, g1 * slider2);
+r1.peak_set(fc1, q1, g1 * slider2);
+l2.peak_set(fc2, q2, g2 * slider2);
+r2.peak_set(fc2, q2, g2 * slider2);
+
+wow_rate = slider4;
+drift_rate = slider4 * 0.317;
+flut_rate = slider4 * 2.618;
+
+// Depth 1.0 のときのピッチ変動 (15 IPSで0.25%)
+max_dev = 0.0025;
+dev = slider3 * max_dev * speed_mul / 1.7;
+
+// ピッチ変動率 = 2*pi*周波数*遅延の振れ幅 なので、振れ幅を逆算する
+wow_target = dev / (2 * $pi * wow_rate) * srate;
+drift_target = dev * 0.4 / (2 * $pi * drift_rate) * srate;
+flut_target = dev * 0.3 * slider5 / (2 * $pi * flut_rate) * srate;
+
+// 読み込み直後は、なめらかに追従させず直接設定する
+!started ? (
+  wow_amp = wow_target;
+  drift_amp = drift_target;
+  flut_amp = flut_target;
+  started = 1;
+);
+
+out_gain = 10 ^ (slider6 / 20);
+
+pdc_delay = base_delay;
+pdc_bot_ch = 0;
+pdc_top_ch = 2;
+
+@sample
+
+// 4Hzごとに新しい乱数を引き、ゆっくり追従させる
+noise_count <= 0 ? (
+  noise_target = rand(2) - 1;
+  noise_count = srate * 0.25;
+);
+noise_count -= 1;
+noise += noise_g * (noise_target - noise);
+
+// スライダー操作時のノイズ防止
+wow_amp += smooth_g * (wow_target - wow_amp);
+drift_amp += smooth_g * (drift_target - drift_amp);
+flut_amp += smooth_g * (flut_target - flut_amp);
+
+speed_var = 1 + 0.2 * noise;
+d = base_delay
+  + wow_amp * wow.lfo(wow_rate * speed_var)
+  + drift_amp * drift.lfo(drift_rate)
+  + flut_amp * flut.lfo(flut_rate * speed_var);
+
+spl0 = l.delay_process(l2.peak_process(l1.peak_process(spl0)), d) * out_gain;
+spl1 = r.delay_process(r2.peak_process(r1.peak_process(spl1)), d) * out_gain;
+
+wp = (wp + 1) & (BUF_SIZE - 1);

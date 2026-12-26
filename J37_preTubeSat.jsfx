@@ -1,0 +1,294 @@
+desc:J37_preTubeSat
+
+// Input transformer saturation
+slider1:0.5<0.01,4,0.01>TransSatDrive
+slider2:100<40,200,1>TransSatLowFc (Hz)
+slider3:20<1,100,1>TsAttack (ms)
+slider4:200<20,1000,1>TsRelease (ms)
+slider5:0.5<0,10,0.1>TsLowSensitivity
+
+// Cathode shelving / pre-emphasis / transformer resonance (15IPS, 7.5IPS)
+slider10:120<60,140,1>CathodeShelving fc (Hz;120,80)
+slider11:-4.5<-8,-2,0.1>CathodeShelving gn (dB;-4.5,-6)
+slider12:1.8<0.7,3.0,0.1>PreEmphasis fc (kHz;1.8,1.2)
+slider13:6.0<2.0,10.0,0.1>PreEmphasis gn (dB;6.0,8.0)
+slider14:22<15,24,0.1>TransRes (kHz;22,18)
+slider15:0<0,1,1{Off,On}>De-Emphasis
+
+// Cathode bias (Ck: 10 = bypassed, 0.1 = partial, 0 = unbypassed)
+slider20:10<0,50,0.1>Cathode Bypass Ck (uF)
+slider21:680<100,2000,10>Cathode Rk (Ohm)
+slider22:2.0<0.1,10,0.1>Cathode Sensitivity
+slider23:0.2<0,0.6,0.01>Asymmetry
+slider24:2.0<0.5,10,0.1>tubeDrive Base
+slider25:0.2<-1,1,0.01>tubeBias
+
+// Choke resonance / plate LPF / output stage
+slider30:16<10,18,0.1>ChokeResFc (kHz;16,14)
+slider31:0.8<0.5,1.2,0.1>ChokeResQ (0.8,0.7)
+slider32:2.5<0.1,3.0,0.01>ChokeResGn (dB;2.5,2.0)
+slider33:32<25,35,0.1>PlateLpfFc (kHz;32,28)
+slider37:1.0<0.1,10,0.1>SymSatDrive1 (1.0,0.7)
+slider38:3.0<0.1,10,0.1>SymSatDrive2 (3.0,2.5)
+slider39:0.55<0,1,0.01>SymSatThres (0.55,0.50)
+
+// Noise
+slider49:2.0<0.5,10,0.1>NoiseDriveBase
+slider50:0.5<0,1,0.01>HissAmount
+slider51:0.3<0,1,0.01>HissDriveLink
+slider52:0.5<0,1,0.01>HumAmount
+slider53:0.1<0,1,0.01>HumDriveLink
+slider54:50<40,60,10>HumFrequency
+
+in_pin:Left
+in_pin:Right
+out_pin:Left
+out_pin:Right
+
+
+@init
+function tanh(x) local(e)
+(
+  x > 10 ? 1 : x < -10 ? -1 : (
+    e = exp(2 * x);
+    (e - 1) / (e + 1);
+  );
+);
+
+// ---- Envelope follower ----
+function env_set(atk_ms, rel_ms) instance(atk_coef rel_coef)
+(
+  atk_coef = 1 - exp(-1 / (atk_ms * 0.001 * srate));
+  rel_coef = 1 - exp(-1 / (rel_ms * 0.001 * srate));
+);
+
+function env_process(x) local(level) instance(val atk_coef rel_coef)
+(
+  level = abs(x);
+  val += (level - val) * (level > val ? atk_coef : rel_coef);
+);
+
+// ---- One-pole filters ----
+function op_set(freq) instance(g)
+(
+  g = 1 - exp(-2 * $pi * min(freq, srate * 0.45) / srate);
+);
+
+function op_lp(x) instance(g z)
+(
+  z += g * (x - z);
+);
+
+function op_hp(x) instance(g z)
+(
+  z += g * (x - z);
+  x - z;
+);
+
+// ---- Biquad (RBJ cookbook) ----
+// type: 0=LPF, 1=HPF, 2=Peaking, 3=LowShelf, 4=HighShelf
+function bq_set(type, freq, q, gain_db)
+  local(A w cosw sinw alpha sq b0 b1 b2 a0 a1 a2)
+  instance(cb0 cb1 cb2 ca1 ca2)
+(
+  freq = min(max(freq, 1), srate * 0.45);
+  A = 10 ^ (gain_db / 40);
+  w = 2 * $pi * freq / srate;
+  cosw = cos(w);
+  sinw = sin(w);
+  alpha = sinw / (2 * q);
+  sq = 2 * sqrt(A) * alpha;
+
+  type == 0 ? (
+    b0 = (1 - cosw) / 2; b1 = 1 - cosw; b2 = b0;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  ) : type == 1 ? (
+    b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = b0;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  ) : type == 2 ? (
+    b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
+  ) : type == 3 ? (
+    b0 = A * ((A + 1) - (A - 1) * cosw + sq);
+    b1 = 2 * A * ((A - 1) - (A + 1) * cosw);
+    b2 = A * ((A + 1) - (A - 1) * cosw - sq);
+    a0 = (A + 1) + (A - 1) * cosw + sq;
+    a1 = -2 * ((A - 1) + (A + 1) * cosw);
+    a2 = (A + 1) + (A - 1) * cosw - sq;
+  ) : (
+    b0 = A * ((A + 1) + (A - 1) * cosw + sq);
+    b1 = -2 * A * ((A - 1) + (A + 1) * cosw);
+    b2 = A * ((A + 1) + (A - 1) * cosw - sq);
+    a0 = (A + 1) - (A - 1) * cosw + sq;
+    a1 = 2 * ((A - 1) - (A + 1) * cosw);
+    a2 = (A + 1) - (A - 1) * cosw - sq;
+  );
+
+  cb0 = b0 / a0; cb1 = b1 / a0; cb2 = b2 / a0;
+  ca1 = a1 / a0; ca2 = a2 / a0;
+);
+
+function bq(x)
+  local(y)
+  instance(cb0 cb1 cb2 ca1 ca2 x1 x2 y1 y2)
+(
+  y = cb0 * x + cb1 * x1 + cb2 * x2 - ca1 * y1 - ca2 * y2;
+  x2 = x1; x1 = x;
+  y2 = y1; y1 = y;
+  y;
+);
+
+// ---- Triode stage with cathode feedback ----
+// Vk = one-pole of the plate current, subtracted from the grid signal.
+// Ck = 0: instant feedback (less gain, less distortion).
+// Large Ck: Vk holds only the slow bias shift (full gain).
+function tube_set(rk, ck_uf, sens, asym, bias) instance(coef fb th_neg b s0 m)
+  local(th t)
+(
+  coef = ck_uf > 0 ? 1 - exp(-1 / (rk * ck_uf * 0.000001 * srate)) : 1;
+  fb = sens * 0.5;
+  th_neg = max(0.1, 1 - asym * 1.5);
+
+  // Operating point, scaled by the threshold on that side
+  th = bias >= 0 ? 1 : th_neg;
+  b = bias * th;
+  t = tanh(b / th);
+  s0 = th * t;        // output offset at idle
+  m = 1 - t * t;      // small-signal slope at the operating point
+);
+
+function tube(x, drive)
+  local(c k w th y t)
+  instance(coef fb th_neg b s0 m vk)
+(
+  c = x * drive - fb * (1 - coef) * vk + b;
+  k = fb * coef / m;
+
+  // Solve w + k * (sat(w) - s0) = c. Newton starting at the
+  // inflection point (w = 0) converges from one side.
+  w = 0;
+  loop(5,
+    th = w >= 0 ? 1 : th_neg;
+    t = tanh(w / th);
+    w -= (w + k * (th * t - s0) - c) / (1 + k * (1 - t * t));
+  );
+
+  th = w >= 0 ? 1 : th_neg;
+  y = (th * tanh(w / th) - s0) / m;   // zero at idle, unity slope
+
+  vk += coef * (y - vk);
+  y / drive;
+);
+
+// ---- Symmetric 2-stage output saturator ----
+function sym_sat(x, th, d1, d2) local(ax s)
+(
+  ax = abs(x);
+  ax <= th ? x : (
+    s = tanh((ax - th) * d1) / d1;
+    s = tanh(s * d2) / d2;
+    (th + s) * sign(x);
+  );
+);
+
+// ---- Hiss (one instance per channel) ----
+function hiss(level) instance(z)
+(
+  z += 0.2 * (rand(2) - 1 - z);
+  z * level;
+);
+
+
+@slider
+envL.env_set(slider3, slider4);
+envR.env_set(slider3, slider4);
+xfL.op_set(slider2);
+xfR.op_set(slider2);
+
+hp18L.bq_set(1, 18, 0.5, 0);
+hp18R.bq_set(1, 18, 0.5, 0);
+shelfL.bq_set(3, slider10, 0.707, slider11);
+shelfR.bq_set(3, slider10, 0.707, slider11);
+preL.bq_set(4, slider12 * 1000, 0.707, slider13);
+preR.bq_set(4, slider12 * 1000, 0.707, slider13);
+resL.bq_set(2, slider14 * 1000, 0.6, 2.5);
+resR.bq_set(2, slider14 * 1000, 0.6, 2.5);
+
+// Inter-stage filters
+lp1L.op_set(28000); lp1R.op_set(28000);
+lp2L.op_set(28000); lp2R.op_set(28000);
+hp1L.op_set(6);     hp1R.op_set(6);
+hp2L.op_set(6);     hp2R.op_set(6);
+
+tube1L.tube_set(slider21, slider20, slider22, slider23, slider25);
+tube1R.tube_set(slider21, slider20, slider22, slider23, slider25);
+tube2L.tube_set(slider21, slider20, slider22, slider23, slider25);
+tube2R.tube_set(slider21, slider20, slider22, slider23, slider25);
+
+chokeL.bq_set(2, slider30 * 1000, slider31, slider32);
+chokeR.bq_set(2, slider30 * 1000, slider31, slider32);
+plateL.bq_set(0, slider33 * 1000, 0.707, 0);
+plateR.bq_set(0, slider33 * 1000, 0.707, 0);
+
+// De-emphasis: exact inverse of the pre-emphasis shelf
+deL.bq_set(4, slider12 * 1000, 0.707, -slider13);
+deR.bq_set(4, slider12 * 1000, 0.707, -slider13);
+
+// Output tone
+airL.bq_set(4, 16000, 0.5, 0.8);
+airR.bq_set(4, 16000, 0.5, 0.8);
+dcL.bq_set(1, 8, 0.5, 0);
+dcR.bq_set(1, 8, 0.5, 0);
+lowL.bq_set(3, 60, 0.5, 1.0);
+lowR.bq_set(3, 60, 0.5, 1.0);
+outL.op_set(25000);
+outR.op_set(25000);
+
+// Noise levels
+hiss_level = 0.0003 * slider50 * (1 + max(0, slider49 - 1) * slider51 * 0.5);
+hum_gain = slider52 * (1 + max(0, slider49 - 1) * slider53 * 0.2);
+hum_inc = slider54 / srate;
+
+
+@sample
+// 1. Input transformer
+driveL = slider1 + envL.env_process(xfL.op_lp(spl0)) * slider5;
+driveR = slider1 + envR.env_process(xfR.op_lp(spl1)) * slider5;
+spl0 = tanh(spl0 * driveL) / driveL;
+spl1 = tanh(spl1 * driveR) / driveR;
+
+// 2. Input EQ
+spl0 = resL.bq(preL.bq(shelfL.bq(hp18L.bq(spl0))));
+spl1 = resR.bq(preR.bq(shelfR.bq(hp18R.bq(spl1))));
+
+// 3. Tube stage 1
+spl0 = hp1L.op_hp(tube1L.tube(lp1L.op_lp(spl0), slider24));
+spl1 = hp1R.op_hp(tube1R.tube(lp1R.op_lp(spl1), slider24));
+
+// 4. Tube stage 2
+spl0 = hp2L.op_hp(tube2L.tube(lp2L.op_lp(spl0), slider24));
+spl1 = hp2R.op_hp(tube2R.tube(lp2R.op_lp(spl1), slider24));
+
+// 5. Choke and plate
+spl0 = plateL.bq(chokeL.bq(spl0));
+spl1 = plateR.bq(chokeR.bq(spl1));
+
+// 6. Output stage
+spl0 = sym_sat(spl0, slider39, slider37, slider38);
+spl1 = sym_sat(spl1, slider39, slider37, slider38);
+
+slider15 ? (
+  spl0 = deL.bq(spl0);
+  spl1 = deR.bq(spl1);
+);
+
+spl0 = outL.op_lp(lowL.bq(dcL.bq(airL.bq(spl0))));
+spl1 = outR.op_lp(lowR.bq(dcR.bq(airR.bq(spl1))));
+
+// 7. Noise (hum is generated once per sample)
+hum_phase += hum_inc;
+hum_phase >= 1 ? hum_phase -= 1;
+hum = (0.00015 * sin(2 * $pi * hum_phase) + 0.00008 * sin(4 * $pi * hum_phase)) * hum_gain;
+
+spl0 += hissL.hiss(hiss_level) + hum;
+spl1 += hissR.hiss(hiss_level) + hum;

@@ -1,0 +1,152 @@
+desc:J37 Tape Saturation
+
+slider1:15<7.5,15,7.5>Tape Speed (IPS)
+slider2:1<0,2,0.1>Bias Level (0=Under, 1=Nominal, 2=Over)
+slider3:1<0.5,3,0.1>Input Drive
+slider4:0.5<0,1,0.01>Tape Thickness (Thin=0, Thick=1)
+slider5:1<0,2,1{888,811,815}>Tape Formula
+slider6:1.0<0.5,2.0,0.1>Saturation
+slider7:0.2<0,0.5,0.01>Hysteresis Width
+slider8:0.5<0,1,0.01>Coercivity
+slider9:0.3<0,1,0.01>Tape Hiss
+slider10:0.5<0,1,0.01>Hiss Brightness
+slider11:0<-12,12,0.1>Output (dB)
+
+// 信号の流れ:
+//   Drive -> 高域損失LPF -> バイアス包絡 -> ヒステリシス -> Langevin飽和
+//   -> DCカット -> ヒス -> Output
+// 状態を持つ関数は instance() を使い、l. / r. で左右を分離する
+
+@init
+function tanh(x) local(e)
+(
+  x > 10 ? 1 : x < -10 ? -1 : (
+    e = exp(2 * x);
+    (e - 1) / (e + 1);
+  );
+);
+// 一次LPFの係数
+function lpf_coef(fc)
+(
+  1 - exp(-2 * $pi * min(fc, srate * 0.45) / srate)
+);
+
+// 高域損失 (一次LPF 2段)
+function erf_process(input) instance(z1 z2)
+(
+  z1 += erf_g * (input - z1);
+  z2 += erf_g * (z1 - z2);
+  z2
+);
+
+// 包絡に応じて実効バイアスを下げる
+function bias_process(input) instance(env)
+(
+  env += bias_g * (abs(input) - env);
+  bias_lv / (1 + ripple_d * env * 5)
+);
+
+// ヒステリシス (play演算子): 同じ入力でも履歴で値が変わる
+// 幅は直近ピークの10%を上限にする (小音量が痩せないように)
+function hyst_process(x) instance(p pk) local(w)
+(
+  pk = max(abs(x), pk * pk_rel);
+  w = min(hyst_w, pk * 0.1);
+  p = min(max(p, x - w), x + w);
+  x + hyst_c * (p - x)
+);
+
+function langevin(x) local(x2)
+(
+  x2 = x * x;
+  abs(x) < 0.1 ?
+    x * (0.333333 - x2 * (0.022222 - x2 * 0.002116))
+  :
+    1 / tanh(x) - 1 / x;
+);
+
+// 3*L(kx)/k は小信号でゲイン1。kが大きいほど深く飽和する
+function saturate(x, bias) local(k)
+(
+  k = sat_k * (1 + bias * 0.5) / 1.5;
+  3 * langevin(k * x) / k
+);
+
+// DCカット (約5Hzの一次HPF)
+function dc_block(x) instance(x1 y1)
+(
+  y1 = x - x1 + dc_r * y1;
+  x1 = x;
+  y1
+);
+
+// ヒス: Brightness 0で暗く、1で白色ノイズ
+function hiss_process() instance(lp) local(white)
+(
+  white = rand(2) - 1;
+  lp += hiss_g * (white - lp);
+  (lp + slider10 * (white - lp)) * hiss_lv
+);
+
+dc_r = exp(-2 * $pi * 5 / srate);
+hiss_g = lpf_coef(2000);
+pk_rel = exp(-1 / (0.1 * srate));
+
+@slider
+
+slider1 == 15 ? (
+  erf_fc = 18000;
+  ripple_scale = 1.0;
+  bias_speed = 0.8;
+) : (
+  erf_fc = 12000;
+  ripple_scale = 1.33;
+  bias_speed = 0.6;
+);
+
+// テープが厚いほど、オーバーバイアスほど高域が落ちる
+erf_fc *= 1 - 0.3 * (slider4 - 0.5);
+erf_fc *= 1 - 0.25 * max(slider2 - 1, 0);
+erf_g = lpf_coef(erf_fc);
+
+slider5 == 0 ? (       // 888
+  headroom = 0.85; width_mul = 1.3; coerc_mul = 0.8; hiss_mul = 1.2;
+) : slider5 == 1 ? (   // 811
+  headroom = 1.0;  width_mul = 1.0; coerc_mul = 1.0; hiss_mul = 1.0;
+) : (                  // 815
+  headroom = 1.1;  width_mul = 0.7; coerc_mul = 1.2; hiss_mul = 0.8;
+);
+
+sat_k = 2 * slider6 / headroom;
+hyst_w = slider7 * 0.1 * width_mul;
+hyst_c = min(slider8 * coerc_mul, 0.9);
+hiss_lv = slider9 * hiss_mul * 0.001;
+
+// バイアス: 全域で連続になるようにする
+slider2 <= 1 ? (
+  bias_lv = 0.5 + slider2 * 0.5;
+  ripple_d = 0.6 - slider2 * 0.3;
+) : (
+  bias_lv = 1.0 + (slider2 - 1) * 0.35;
+  ripple_d = 0.3 - (slider2 - 1) * 0.1;
+);
+ripple_d *= ripple_scale;
+
+// 48kHz基準の追従速度をサンプルレートに合わせて換算
+bias_g = 1 - pow(1 - bias_speed * 0.1, 48000 / srate);
+
+out_gain = 10 ^ (slider11 / 20);
+
+@sample
+
+l.x = l.erf_process(spl0 * slider3);
+r.x = r.erf_process(spl1 * slider3);
+
+l.b = l.bias_process(l.x);
+r.b = r.bias_process(r.x);
+
+l.y = saturate(l.hyst_process(l.x), l.b);
+r.y = saturate(r.hyst_process(r.x), r.b);
+
+spl0 = (l.dc_block(l.y) + l.hiss_process()) * out_gain;
+spl1 = (r.dc_block(r.y) + r.hiss_process()) * out_gain;
